@@ -1,0 +1,12 @@
+# HTTP client with TLS impersonation (chrome150 support needs recent version)
+curl_cffi>=0.15.0
+
+# Web framework
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+
+# HTML parsing
+beautifulsoup4>=4.12.0
+
+# Pydantic (FastAPI dependency, v2 required for latest FastAPI)
+pydantic>=2.0.0
